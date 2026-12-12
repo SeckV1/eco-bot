@@ -425,6 +425,8 @@ client.once('clientReady', async () => {
     { name: 'eco-reparar', description: '🩺 Reescreve painéis de verificação e regulamento, atualiza o portal', default_member_permissions: '8', dm_permission: false },
     { name: 'alerta', description: '🚨 Envia um alerta para a área de Administração', default_member_permissions: '2097154', dm_permission: false,
       options: [{ name: 'mensagem', description: 'O que aconteceu?', type: 3, required: true }] },
+    { name: 'clear', description: '🧹 Apaga mensagens deste canal (sem número = tudo)', default_member_permissions: '8192', dm_permission: false,
+      options: [{ name: 'quantidade', description: 'Quantas apagar. Deixe vazio para limpar TUDO que o Discord permitir', type: 4, required: false, min_value: 1, max_value: 10000 }] },
   ];
   try { await client.application.commands.set(cmds, GUILD_ID); console.log('✅ Comandos slash registrados'); }
   catch (e) { console.error('⚠️ Comandos:', e.message); }
@@ -497,6 +499,9 @@ async function garantirGifts(guild) {
 
 client.on('interactionCreate', async (it) => {
   try {
+    if (it.isButton() && it.customId === 'clear_fechar') {
+      return it.deleteReply().catch(() => {});
+    }
     if (it.isButton() && it.customId === 'portal') {
       const est = getEstatico();
       if (!est) return it.reply({ content: '⏳ O portal está sendo estabelecido — tente novamente em instantes.', ephemeral: true });
@@ -537,6 +542,50 @@ client.on('interactionCreate', async (it) => {
         if (!it.member.permissions.has(PermissionFlagsBits.ModerateMembers)) return it.reply({ content: '🚫 Apenas staff.', ephemeral: true });
         alertar(it.guild, `⚠️ **REPORT STAFF — ${it.user.tag}**\n${it.options.getString('mensagem')}`);
         return it.reply({ content: '✅ Alerta entregue à administração.', ephemeral: true });
+      }
+      // 🧹 /clear — limpa mensagens deste canal.
+      //   /clear 500  → apaga 500
+      //   /clear      → MODO TUDO: apaga tudo que o Discord permitir
+      // Limites da plataforma: lotes de 100; só < 14 dias; fixadas preservadas.
+      if (it.commandName === 'clear') {
+        const podeApagar = it.member?.permissions?.has(PermissionFlagsBits.ManageMessages) || it.member?.permissions?.has(PermissionFlagsBits.Administrator);
+        if (!podeApagar) return it.reply({ content: '🚫 Você precisa da permissão **Gerenciar Mensagens**.', ephemeral: true });
+        const canal = it.channel;
+        if (!canal || typeof canal.bulkDelete !== 'function') return it.reply({ content: '⚠️ Este comando só funciona em canal de texto.', ephemeral: true });
+        const qtd = it.options.getInteger('quantidade');
+        const modoTudo = qtd == null;
+        await it.deferReply({ ephemeral: true });
+        const permissaoBot = canal.permissionsFor?.(client.user)?.has(PermissionFlagsBits.ManageMessages);
+        if (!permissaoBot) return it.editReply({ content: '🚫 Eu não tenho a permissão **Gerenciar Mensagens** neste canal. Dá o cargo/permissão pra mim e tenta de novo.' });
+        const TETO = 20000; // trava de segurança do modo tudo
+        let total = 0, restante = modoTudo ? TETO : qtd, tentativas = 0, ultimoAviso = 0, parouPorAntigas = false;
+        while (restante > 0 && tentativas < 300) {
+          tentativas++;
+          const lote = await canal.messages.fetch({ limit: Math.min(restante, 100) }).catch(() => null);
+          if (!lote || !lote.size) break;
+          const alvo = lote.filter(m => !m.pinned);          // fixadas ficam
+          if (!alvo.size) break;
+          const apagadas = await canal.bulkDelete(alvo, true).catch(e => { console.error('🧹 clear:', e?.message || e); return null; });
+          const n = apagadas ? apagadas.size : 0;
+          total += n;
+          restante -= n;
+          if (n === 0) { parouPorAntigas = alvo.size > 0; break; } // sobraram só antigas (>14 dias)
+          if (Date.now() - ultimoAviso > 8000) {              // progresso a cada ~8s
+            ultimoAviso = Date.now();
+            await it.editReply({ content: `🧹 Apagando... **${total}** já foram.` }).catch(() => {});
+          }
+          if (restante > 0) await new Promise(r => setTimeout(r, 1200)); // respiro anti-rate-limit
+        }
+        const sobra = modoTudo ? 0 : restante;
+        const aviso = sobra > 0
+          ? `\n⏳ ${sobra} não foram apagadas: **mais de 14 dias** (limite do Discord) ou **fixadas**.`
+          : parouPorAntigas ? '\n⏳ Parei nas mensagens com **mais de 14 dias** (limite do Discord).'
+          : (modoTudo && restante <= 0) ? '\n⚠️ Atingi o limite de segurança de 20.000 — rode `/clear` de novo para continuar.' : '';
+        const resumo = total > 0
+          ? `🧹 **Tudo limpo, chefe!** ${total} mensagem(ns) apagada(s).${aviso}`
+          : `🤷 Nada apagável aqui — as mensagens restantes têm **mais de 14 dias** ou estão **fixadas**.`;
+        const fechar = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('clear_fechar').setLabel('✅ Fechar').setStyle(ButtonStyle.Secondary));
+        return it.editReply({ content: resumo, components: [fechar] });
       }
     }
   } catch (e) { console.error('🛡️ Interação:', e.message); try { it.reply({ content: '⚠️ Falha temporária — tenta de novo.', ephemeral: true }).catch(() => {}); } catch {} }
