@@ -610,29 +610,34 @@ client.on('interactionCreate', async (it) => {
           const novas = alvo.filter(m => Date.now() - m.createdTimestamp < LIMITE_14D);
           const antigas = alvo.filter(m => Date.now() - m.createdTimestamp >= LIMITE_14D);
           let apagouNesteLote = 0;
+          // 1) NOVAS (<14 dias): um único bulk delete = some na hora, sem pausa
           if (novas.size) {
             const apagadas = await canal.bulkDelete(novas, false).catch(e => { console.error('🧹 clear lote:', e?.message || e); return null; });
             const n = apagadas ? apagadas.size : 0;
             total += n; restante -= n; apagouNesteLote += n;
           }
-          for (const m of antigas.values()) {
-            if (restante <= 0) break;
-            if (Date.now() - inicio > orcamentoMs) { parouPorTempo = true; break; }
-            const ok = await m.delete().then(() => true).catch(() => false);
-            if (ok) { total++; restante--; apagouNesteLote++; }
-            await new Promise(r => setTimeout(r, 250));            // rate-limit por mensagem
+          // 2) ANTIGAS (>14 dias): o Discord não deixa em lote; vai em blocos de 5 (máximo que o limite permite)
+          if (antigas.size && restante > 0) {
+            const fila = [...antigas.values()];
+            for (let i = 0; i < fila.length && restante > 0; i += 5) {
+              if (Date.now() - inicio > orcamentoMs) { parouPorTempo = true; break; }
+              const bloco = fila.slice(i, i + Math.min(5, restante));
+              const res = await Promise.allSettled(bloco.map(m => m.delete()));
+              const okN = res.filter(r => r.status === 'fulfilled').length;
+              total += okN; restante -= okN; apagouNesteLote += okN;
+              if (Date.now() - ultimoAviso > 3000) {
+                ultimoAviso = Date.now();
+                await it.editReply({ content: `🧹 **${total}** apagada(s)... (as antigas vão 1 a 1 — limite do Discord)` }).catch(() => {});
+              }
+            }
           }
           if (parouPorTempo) break;
           if (apagouNesteLote === 0) break;                       // nada apagável nesta leva
-          if (Date.now() - ultimoAviso > 8000) {                  // progresso a cada ~8s
-            ultimoAviso = Date.now();
-            await it.editReply({ content: `🧹 Apagando... **${total}** já foram.` }).catch(() => {});
-          }
-          if (restante > 0) await new Promise(r => setTimeout(r, 900));
         }
         const aviso = restante > 0
           ? `\n⏳ ${restante} ficaram para trás ${parouPorTempo ? '(limite de tempo desta execução — *as antigas são lentas*)' : '(fixadas ou sem permissão)'}. Rode \`/clear ${restante}\` de novo.`
           : '';
+        console.log(`🧹 clear: ${total} apagada(s) em ${Date.now() - inicio}ms (pedido: ${qtd})`);
         const resumo = total > 0
           ? `🧹 **Tudo limpo, chefe!** ${total} mensagem(ns) apagada(s).${aviso}`
           : `🤷 Nada apagável aqui — as restantes estão **fixadas** ou eu não tenho permissão.`;
@@ -991,8 +996,8 @@ async function gifAnexo(url) {
     return { attachment: buf, name: 'eco.gif' };
   } catch { return null; }
 }
-// 🔥 PRÉ-AQUECIMENTO: no boot, baixa o catálogo inteiro pro cache em segundo plano (zero primeira demora)
-try { Promise.allSettled(Object.values(GIF_CATALOGO).flat().map(id => gifAnexo(`https://media.giphy.com/media/${id}/giphy.gif`))); } catch {}
+// 🔥 PRÉ-AQUECIMENTO: espera 60s (o boot fica livre pra responder comando) e baixa o catálogo em segundo plano
+setTimeout(() => { try { Promise.allSettled(Object.values(GIF_CATALOGO).flat().map(id => gifAnexo(`https://media.giphy.com/media/${id}/giphy.gif`))); } catch {} }, 60000);
 
 // ═══════════ WALLPAPERS SOB DEMANDA (aba Wallpapers) ═══════════
 // Digitou "wallpaper" no canal certo → o bot recebe a do canal:
