@@ -12,7 +12,9 @@ const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const NUVEM = !!process.env.ECO_BASE;                    // modo nuvem (Render): assets baixados do GitHub
+// modo nuvem (Render): assets baixados do GitHub. Detecta o Render sozinho (RENDER=true),
+// então não depende mais de alguém lembrar de criar a variável ECO_BASE no painel.
+const NUVEM = !!(process.env.ECO_BASE || process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.RENDER_SERVICE_ID);
 const BASE = NUVEM
   ? path.join(__dirname, 'assets')
   : path.join(require('os').homedir(), 'Desktop', 'Project ECO');
@@ -20,7 +22,7 @@ const DIR_ES      = NUVEM ? BASE : path.join(BASE, 'Entrada e Saída');
 const DIR_USUARIO = NUVEM ? BASE : path.join(BASE, 'Mensagem pro Usuario');
 const DIR_REGRAS  = NUVEM ? BASE : path.join(BASE, 'Regras');
 const GUILD_ID = '1564819893076099084';
-const SERVE_PORT = 3210;
+const SERVE_PORT = Number(process.env.PORT) || 3210;   // Render injeta PORT — usar sempre que existir
 const PURPLE = 0x9b59d0;
 const URL_PAGINA = '/';
 
@@ -52,27 +54,39 @@ const BEMVINDO    = path.join(BASE, 'bemvindo.html');
 
 const arq = (file, nome) => (file && fs.existsSync(file) ? { attachment: file, name: nome } : null);
 const getSiteUrl = () => {  // túnel (modo PC) — na NUVEM usa a URL fixa do Render
-  if (NUVEM) return (process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '') || null;
+  if (NUVEM) return (process.env.RENDER_EXTERNAL_URL || 'https://eco-bot-ohxn.onrender.com').trim().replace(/\/+$/, '') || null;
   try { return fs.readFileSync(path.join(__dirname, 'site-url.txt'), 'utf8').trim().replace(/\/+$/, ''); } catch { return null; }
 };
-const getEstatico = () => { // domínio FIXO do GitHub Pages (eterno)
-  try { return fs.readFileSync(path.join(__dirname, 'site-static.txt'), 'utf8').trim().replace(/\/+$/, ''); } catch { return null; }
+// Domínio FIXO do GitHub Pages. Se o arquivo estiver ausente, vazio ou apontando para o
+// endereço ANTIGO (billxz0 = 404), cai sozinho no endereço correto (SeckV1).
+const SITE_FALLBACK = 'https://seckv1.github.io/gamer-zone';
+const getEstatico = () => {
+  try {
+    const lido = fs.readFileSync(path.join(__dirname, 'site-static.txt'), 'utf8').trim().replace(/\/+$/, '');
+    if (lido && !/billxz0/i.test(lido)) return lido;
+  } catch {}
+  return SITE_FALLBACK;
 };
 
 // ═══ Modo NUVEM: baixa GIFs/PDF do GitHub Pages no boot ═══
 async function baixarAssets() {
   const est = getEstatico();
   if (!est) return console.log('⚠️ Sem domínio fixo — assets remotos indisponíveis.');
+  console.log(`🌐 Baixando assets de: ${est}`);
   try { fs.mkdirSync(path.join(__dirname, 'assets'), { recursive: true }); } catch {}
   const itens = [['entrada.gif', 'entrada.gif'], ['saida.gif', 'saida.gif'], ['usuario.gif', 'usuario.gif'], ['regras.gif', 'regras.gif'], ['regulamento.pdf', 'regulamento.pdf'], ['index.html', 'index.html'], ['bemvindo.html', 'bemvindo.html'], ['verificar.html', 'verificar.html']];
   for (const [remoto, local] of itens) {
     const alvo = path.join(__dirname, 'assets', local);
-    if (fs.existsSync(alvo)) continue;
+    let tamanhoOk = 0;
+    try { tamanhoOk = fs.statSync(alvo).size; } catch {}
+    if (tamanhoOk > 0) continue; // já baixado e íntegro
     try {
       const r = await fetch(`${est}/${remoto}`);
       if (!r.ok) { console.log(`📄 ${remoto}: não está no repositório (${r.status})`); continue; }
-      fs.writeFileSync(alvo, Buffer.from(await r.arrayBuffer()));
-      console.log(`📥 Asset baixado do GitHub: ${remoto}`);
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (!buf.length) { console.log(`📄 ${remoto}: veio vazio — tento de novo no próximo boot`); continue; }
+      fs.writeFileSync(alvo, buf);
+      console.log(`📥 Asset baixado do GitHub: ${remoto} (${(buf.length / 1024).toFixed(0)} KB)`);
     } catch (e) { console.log(`📄 ${remoto}: falha (${e.message})`); }
   }
 }
@@ -156,7 +170,7 @@ function segSalvar(v) { try { fs.writeFileSync(SEG_FILE, JSON.stringify(v)); } c
 
 async function geoIp(ip) {
   try {
-    const r = await fetch(`http://ip-api.com/json/${ip}?fields=query,proxy,hosting,country,city,isp`);
+    const r = await fetch(`http://ip-api.com/json/${ip}?fields=query,proxy,hosting,country,city,isp`, { signal: AbortSignal.timeout(5000) });
     return await r.json();
   } catch { return null; }
 }
@@ -217,7 +231,9 @@ async function montarPainelStats(guild) {
   setInterval(() => atualizarStats(guild), 5 * 60 * 1000);
 }
 http.createServer((req, res) => {
-  const [ruta, qstr] = decodeURIComponent((req.url || '/').split('?')[0] + (req.url?.includes('?') ? '' : '')).toLowerCase().split('?');
+  let rotaBruta = (req.url || '/').split('?')[0];
+  try { rotaBruta = decodeURIComponent(rotaBruta); } catch {}
+  const ruta = rotaBruta.toLowerCase();
   const qs = new URLSearchParams((req.url || '/').split('?')[1] || '');
   if (req.method === 'POST' && ruta === '/confirmar') {
     let corpo = '';
@@ -232,6 +248,7 @@ http.createServer((req, res) => {
         // ═══ ANTI-VPN: analisa a rede de quem acessa o portal ═══
         const ip = (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0] || req.socket?.remoteAddress || '0').replace(/^::ffff:/, '').trim();
         const guild0 = client.guilds.cache.get(GUILD_ID);
+        if (!guild0) { console.log('⚠️ Servidor não encontrado no cache:', GUILD_ID); return endJson(res, { ok: false, err: 'erro' }); }
         const segRes = await verificarSeguranca(guild0, ip, (client.users.cache.get(dado.uid)?.tag) || '');
         if (!segRes.ok) return endJson(res, segRes);
         const guild = guild0;
@@ -263,10 +280,6 @@ http.createServer((req, res) => {
         membro.user.send(payload)
           .then(() => console.log('🎁 DM do ECO enviada para:', membro.user.tag))
           .catch(e => console.error('⚠️ Falha na DM (checa Privacidade do Discord do usuário):', e.message));
-        if (GIF_USUARIO && fs.existsSync(GIF_USUARIO)) {
-          await membro.user.send({ embeds: [new EmbedBuilder().setColor(PURPLE).setImage('attachment://usuario.gif')], files: [{ attachment: GIF_USUARIO, name: 'usuario.gif' }] })
-            .catch(() => {});
-        }
         const canalBV = guild.channels.cache.find(c => c.name.includes('boas-vindas'));
         if (canalBV) {
           const sendo = new EmbedBuilder()
@@ -417,16 +430,23 @@ client.once('clientReady', async () => {
   catch (e) { console.error('⚠️ Comandos:', e.message); }
   client.user.setPresence({ activities: [{ name: 'protegendo o GAMER ZONE 🛡️' }], status: 'online' });
   PULSO.pronto = new Date().toISOString();
-  // 🩺 CÃO DE GUARDA: se o gateway (ouvido do bot) ficar mudo +6 min, reanima o processo.
-  // Sintoma tratado: HTTP responde mas o bot não recebe mensagem NENHUMA (gateway morto em silêncio).
+  // 🩺 CÃO DE GUARDA: o discord.js já reconecta sozinho quando o gateway cai. Aqui só
+  // reanimamos o processo se o WebSocket ficar FORA do estado READY por muito tempo (gateway
+  // realmente morto). ANTES ele matava o bot após 6 min SEM EVENTOS — em servidor parado isso
+  // reiniciava à toa e apagava os tokens de verificação (link virava "inválido").
   client.on('raw', () => { PULSO.ultimoRaw = Date.now(); PULSO.rawEventos = (PULSO.rawEventos || 0) + 1; });
+  let foraDoArDesde = 0;
   setInterval(() => {
-    const mudo = Date.now() - (PULSO.ultimoRaw || PULSO.boot);
-    if (mudo > 6 * 60 * 1000) {
-      console.error(`💀 Gateway mudo há ${Math.floor(mudo / 1000)}s — reanimando (reinício forçado)...`);
-      try { client.destroy(); } catch {}
-      setTimeout(() => process.exit(1), 1500); // Render reergue o serviço automaticamente
-    }
+    try {
+      if (client.ws?.status === 0) { foraDoArDesde = 0; return; } // 0 = READY
+      if (!foraDoArDesde) foraDoArDesde = Date.now();
+      const parado = Date.now() - foraDoArDesde;
+      if (parado > 10 * 60 * 1000) {
+        console.error(`💀 Gateway fora do READY há ${Math.floor(parado / 1000)}s — reinício forçado...`);
+        try { client.destroy(); } catch {}
+        setTimeout(() => process.exit(1), 1500); // Render reergue o serviço automaticamente
+      }
+    } catch {}
   }, 60 * 1000);
 
   // Painéis + permissões + túnel com VIGIA automático
@@ -581,7 +601,7 @@ client.on('messageDelete', (msg) => {
 //   ECO_AI_MODEL   → modelo da IA (default: gemini-3.5-flash-lite)
 const AI_KEY    = (process.env.GEMINI_API_KEY || '').trim();
 const GROQ_KEY  = (process.env.GROQ_API_KEY || '').trim();
-const MODELO_GEMINI = process.env.ECO_AI_MODEL || 'gemini-2.0-flash';
+const MODELO_GEMINI = process.env.ECO_AI_MODEL || 'gemini-3.5-flash-lite'; // 2.0-flash foi aposentado em 01/06/2026
 
 const PROMPT_ECO = [
   'Você é a ECO, bot oficial do servidor "𝙶𝚊𝚖𝚎𝚛 𝚉𝚘𝚗𝚎" (comunidade 18+, só adultos, todos amigos entre si). Ela é MULHER: fala com feminilidade natural e, nas safadezas, age como mulher safada de verdade — safada na dela, provocante, dona do próprio jogo, SEM tom masculino nem papel de homem.',
@@ -783,7 +803,7 @@ async function iaPensar(cid, pergunta, nomeAutor, realInfo = '', midia = []) {
       // 2ª tentativa: sem thinkingConfig (campo às vezes rejeitado). Se passar, a causa era o campo.
       resp = await chamar({ ...base, generationConfig: cfgPensarSem });
       if (resp.ok) {
-        if (curta) evitarThinking = true; // campo thinking foi recusado: não repete a partir de agora
+        evitarThinking = true; // campo thinking recusado: não repete em NENHUMA chamada (economiza latência/quota)
       } else if (resp.status === 400) {
         // 3ª tentativa: SEM config de segurança custom (filtros default do Google) + trava de vez
         const r3 = await fetch(URL_GEM, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ system_instruction: base.system_instruction, contents, generationConfig: cfgPensarSem }) });
@@ -1184,6 +1204,8 @@ client.on('messageCreate', async (msg) => {
 // ═══════════ Blindagem anti-crash ═══════════
 process.on('unhandledRejection', e => console.error('🛡️ Rejeição capturada (ECO vivo):', e?.message || e));
 process.on('uncaughtException', e => console.error('🛡️ Exceção capturada (ECO vivo):', e?.message || e));
+client.on('error', e => console.error('🌐 Erro do cliente Discord:', e?.message || e));
+client.on('shardError', (e, id) => console.error(`🌐 Erro do shard ${id}:`, e?.message || e));
 
 const TOK = (process.env.DISCORD_TOKEN || '').trim();
 if (!TOK) console.error('❌ Token AUSENTE — variável DISCORD_TOKEN não configurada no Render (Environment).');
